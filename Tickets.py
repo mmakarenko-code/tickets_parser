@@ -15,6 +15,29 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.common.action_chains import ActionChains
 
 
+EVENT_COLUMNS = [
+    'Оригинальное название',
+    'Название события',
+    'ID События',
+    'Дата проведения',
+    'Площадка/место проведения',
+    'place ID тикетпро',
+    'Рубрика - название',
+    'ID рубрики тикетпро',
+    'Баннер',
+    'Описание события',
+    'Организатор',
+    'Тип интегратора',
+    'place ID afisha24',
+    'ID тикетпроplace',
+    'place ID bezkassira',
+    'Рубрика - название',
+    'ID рубрики afisha24',
+    'ID рубрики тикетпро',
+    'ID рубрики bezkassira',
+]
+
+
 def clean_tags(value):
     if is_empty(value):
         return set()
@@ -266,7 +289,8 @@ def parse_ticket():
             "Тип интегратора": "ticketpro",
         })
 
-    return pd.DataFrame(out)
+    df = pd.DataFrame(out).reindex(columns=EVENT_COLUMNS, fill_value='')
+    return df
 
 
 
@@ -530,28 +554,7 @@ def parse_afisha():
 
         out.append(elem)
 
-    df = pd.DataFrame(
-        out,
-        columns=[
-            'Оригинальное название',
-            'Название события',
-            'ID События',
-            'Дата проведения',
-            'Площадка/место проведения',
-            'place ID afisha24',
-            'place ID тикетпро',
-            'place ID bezkassira',
-            'Рубрика - название',
-            'ID рубрики afisha24',
-            'ID рубрики тикетпро',
-            'ID рубрики bezkassira',
-            'Баннер',
-            'Описание события',
-            'Организатор',
-            'Тип интегратора'
-        ]
-    )
-
+    df = pd.DataFrame(out).reindex(columns=EVENT_COLUMNS, fill_value='')
     return df
 
 
@@ -605,10 +608,10 @@ def parse_bezkassira():
             elements = rub_tab.find_elements(By.TAG_NAME, 'a')[1:]
             rubs_name = ", ".join(sorted({x.text.strip() for x in elements if x.text.strip()}))
             rubs_id = [rub.get_attribute('href')[:-1].split('/')[-1] for rub in elements]
-            elem['Рубрика - название '] = rubs_name
+            elem['Рубрика - название'] = rubs_name
             elem['ID рубрики afisha24'] = ''
-            elem['ID  рубрики тикетпро'] = ''
-            elem['ID  рубрики bezkassira'] = rubs_id
+            elem['ID рубрики тикетпро'] = ''
+            elem['ID рубрики bezkassira'] = rubs_id
             try:
                 banner = driver.find_element(By.CLASS_NAME, 'img-content')
                 elem['Баннер'] = banner.find_element(By.TAG_NAME, 'img').get_attribute('src')
@@ -626,7 +629,7 @@ def parse_bezkassira():
                 elem['Организатор'] = ''
             elem['Тип интегратора'] = 'bezkassira'
             out.append(elem)
-    df = pd.DataFrame(out)
+    df = pd.DataFrame(out).reindex(columns=EVENT_COLUMNS, fill_value='')
     return df
 
 
