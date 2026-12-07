@@ -212,61 +212,232 @@ def final_collapse(df):
 
 
 def parse_ticket():
-    wait = WebDriverWait(driver, 15)
+    import json
+    import re
+    from datetime import datetime
+    from urllib.parse import urljoin, urlsplit
+
+    import pandas as pd
+    from selenium.common.exceptions import StaleElementReferenceException
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.support import expected_conditions as EC
+    from selenium.webdriver.support.ui import WebDriverWait
+
+    wait = WebDriverWait(
+        driver,
+        60,
+        ignored_exceptions=(StaleElementReferenceException,),
+    )
+    base_url = "https://ticketpro.by/"
     menu = (By.CSS_SELECTOR, 'main nav:not([aria-label]) > a[href^="/ru/"]')
-    cards = (By.CSS_SELECTOR, 'main a[class~="group/eventCard"][href^="/ru/event/"]')
-    more = (By.XPATH, "//main//button[normalize-space(.)='Показать больше']")
+    cards = (
+        By.CSS_SELECTOR,
+        'main a[class~="group/eventCard"][href^="/ru/event/"]',
+    )
+    more = (
+        By.XPATH,
+        "//main//button[normalize-space(.)='Показать больше']",
+    )
     heading = (By.CSS_SELECTOR, "main h1")
-    months = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
+    months = (
+        "января февраля марта апреля мая июня июля августа "
+        "сентября октября ноября декабря"
+    ).split()
 
     def text(selector, by=By.CSS_SELECTOR):
-        return " ".join(" ".join(e.text.split()) for e in driver.find_elements(by, selector)).strip()
+        return " ".join(
+            " ".join((e.get_attribute("textContent") or "").split())
+            for e in driver.find_elements(by, selector)
+        ).strip()
 
     def format_date(value):
-        date = datetime.fromisoformat(value)
+        date = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
         return f"{date.day} {months[date.month - 1]} {date:%Y %H:%M}"
 
-    driver.get("https://ticketpro.by/")
-    categories = [
-        (a.get_attribute("textContent").strip(), a.get_attribute("href"))
-        for a in wait.until(EC.presence_of_all_elements_located(menu))
-        if urlsplit(a.get_attribute("href")).path.rstrip("/") != "/ru/bilety-v-kino"
-    ]
+    def get_categories(d):
+        chunks = []
+        decoder = json.JSONDecoder()
+
+        for script in d.find_elements(By.CSS_SELECTOR, "script:not([src])"):
+            content = (script.get_attribute("textContent") or "").strip()
+            prefix = "self.__next_f.push("
+
+            if not content.startswith(prefix):
+                continue
+
+            try:
+                payload, _ = decoder.raw_decode(content[len(prefix):])
+            except json.JSONDecodeError:
+                continue
+
+            if (
+                isinstance(payload, list)
+                and len(payload) > 1
+                and payload[0] == 1
+                and isinstance(payload[1], str)
+            ):
+                chunks.append(payload[1])
+
+        content = "".join(chunks)
+
+        for match in re.finditer(r'"categories"\s*:\s*(\[)', content):
+            try:
+                items, _ = decoder.raw_decode(content[match.start(1):])
+            except json.JSONDecodeError:
+                continue
+
+            result = [
+                (
+                    " ".join(item["name"].split()),
+                    urljoin(base_url, f"ru/{item['slug']}"),
+                )
+                for item in items
+                if isinstance(item, dict)
+                and item.get("name")
+                and item.get("slug")
+                and item["slug"] != "bilety-v-kino"
+                and not item.get("primaryCategoryId")
+            ]
+
+            if result:
+                return list(dict.fromkeys(result))
+
+        result = []
+        for element in d.find_elements(*menu):
+            name = " ".join(
+                (element.get_attribute("textContent") or "").split()
+            )
+            url = element.get_attribute("href")
+            if (
+                name
+                and url
+                and urlsplit(url).path.rstrip("/") != "/ru/bilety-v-kino"
+            ):
+                result.append((name, url))
+
+        return list(dict.fromkeys(result)) or False
+
+    def schema_events(data):
+        if isinstance(data, list):
+            for item in data:
+                yield from schema_events(item)
+        elif isinstance(data, dict):
+            types = data.get("@type", [])
+            if isinstance(types, str):
+                types = [types]
+            if "Event" in types:
+                yield data
+            if "@graph" in data:
+                yield from schema_events(data["@graph"])
+
+    driver.get(base_url)
+    categories = wait.until(get_categories)
     links = {}
+
     for name, url in categories:
         slug = urlsplit(url).path.rstrip("/").split("/")[-1]
         driver.get(url)
         wait.until(EC.visibility_of_element_located(heading))
+
+        if driver.find_elements(*more):
+            wait.until(EC.presence_of_all_elements_located(menu))
+
         while driver.find_elements(*more):
             count = len(driver.find_elements(*cards))
             button = wait.until(EC.element_to_be_clickable(more))
+            driver.execute_script(
+                "arguments[0].scrollIntoView({block: 'center'});",
+                button,
+            )
             driver.execute_script("arguments[0].click();", button)
-            wait.until(lambda d: len(d.find_elements(*cards)) > count)
-        for card in driver.find_elements(*cards):
-            links.setdefault(card.get_attribute("href"), {})[name] = slug
+            wait.until(
+                lambda d: len(d.find_elements(*cards)) > count
+                and all(e.is_enabled() for e in d.find_elements(*more))
+            )
+
+        urls = driver.execute_script(
+            """
+            return Array.from(
+                document.querySelectorAll(arguments[0]),
+                element => element.href
+            );
+            """,
+            cards[1],
+        )
+
+        for event_url in dict.fromkeys(urls):
+            if event_url:
+                links.setdefault(event_url, {})[name] = slug
 
     out = []
+
     for url, rubrics in links.items():
         driver.get(url)
-        title = " ".join(wait.until(EC.visibility_of_element_located(heading)).text.split())
+        title = " ".join(
+            wait.until(EC.visibility_of_element_located(heading)).text.split()
+        )
         sessions = []
-        for script in driver.find_elements(By.CSS_SELECTOR, 'script[type="application/ld+json"]'):
-            data = json.loads(script.get_attribute("textContent"))
-            sessions.extend(item for item in data.get("@graph", [data]) if item.get("@type") == "Event")
 
-        dates = list(dict.fromkeys(format_date(s["startDate"]) for s in sessions if s.get("startDate")))
-        header_dates = driver.find_elements(By.CSS_SELECTOR, "main time[datetime]:not(a time)")
+        for script in driver.find_elements(
+            By.CSS_SELECTOR,
+            'script[type="application/ld+json"]',
+        ):
+            content = script.get_attribute("textContent") or ""
+            try:
+                data = json.loads(content)
+            except json.JSONDecodeError:
+                continue
+            sessions.extend(schema_events(data))
+
+        dates = list(dict.fromkeys(
+            format_date(session["startDate"])
+            for session in sessions
+            if session.get("startDate")
+        ))
+
+        header_dates = list(dict.fromkeys(
+            element.get_attribute("datetime")
+            for element in driver.find_elements(
+                By.XPATH,
+                "//main//time[@datetime][not(ancestor::a)]",
+            )
+            if element.get_attribute("datetime")
+        ))
+
         if not dates:
-            dates = [format_date(e.get_attribute("datetime")) for e in header_dates]
+            dates = [format_date(value) for value in header_dates]
+
         if len(header_dates) == 2 and len(sessions) <= 1:
-            dates = [" – ".join(format_date(e.get_attribute("datetime")) for e in header_dates)]
-        venues = [s["location"] for s in sessions if s.get("location")]
-        venue_names = dict.fromkeys(place["name"] for place in venues if place.get("name"))
-        venue_urls = {place["url"] for place in venues if place.get("url")}
-        banner = driver.find_elements(By.CSS_SELECTOR, 'meta[property="og:image"]')
+            dates = [" – ".join(
+                format_date(value) for value in header_dates
+            )]
+
+        venues = []
+        for session in sessions:
+            locations = session.get("location") or []
+            if isinstance(locations, dict):
+                locations = [locations]
+            if isinstance(locations, list):
+                venues.extend(
+                    place for place in locations
+                    if isinstance(place, dict)
+                )
+
+        venue_names = dict.fromkeys(
+            place["name"] for place in venues if place.get("name")
+        )
+        venue_urls = {
+            place["url"] for place in venues if place.get("url")
+        }
+
+        banner = driver.find_elements(
+            By.CSS_SELECTOR,
+            'meta[property="og:image"]',
+        )
         organizer = text(
-            "//main//*[@role='region'][@aria-labelledby = "
-            "//main//button[normalize-space(.)='Организатор']/@id]//p[1]",
+            "(//main//*[@role='region'][@aria-labelledby = "
+            "//main//button[normalize-space(.)='Организатор']/@id]"
+            "//p)[1]",
             By.XPATH,
         )
 
@@ -277,19 +448,25 @@ def parse_ticket():
             "Дата проведения": dates or "",
             "Площадка/место проведения": ", ".join(venue_names),
             "place ID afisha24": "",
-            "place ID тикетпро": next(iter(venue_urls)) if len(venue_urls) == 1 else "",
+            "place ID тикетпро": (
+                next(iter(venue_urls)) if len(venue_urls) == 1 else ""
+            ),
             "place ID bezkassira": "",
             "Рубрика - название": ", ".join(sorted(rubrics)),
             "ID рубрики afisha24": "",
-            "ID рубрики тикетпро": [rubrics[name] for name in sorted(rubrics)],
+            "ID рубрики тикетпро": [
+                rubrics[name] for name in sorted(rubrics)
+            ],
             "ID рубрики bezkassira": "",
-            "Баннер": banner[0].get_attribute("content") if banner else "",
+            "Баннер": (
+                banner[0].get_attribute("content") if banner else ""
+            ),
             "Описание события": text("main .html-content"),
             "Организатор": organizer,
             "Тип интегратора": "ticketpro",
         })
 
-    df = pd.DataFrame(out).reindex(columns=EVENT_COLUMNS, fill_value='')
+    df = pd.DataFrame(out).reindex(columns=EVENT_COLUMNS, fill_value="")
     return df
 
 
@@ -652,11 +829,14 @@ afisha = parse_afisha()
 kass = parse_bezkassira()
 ticket = parse_ticket()
 
-afisha.to_csv('afisha_17.11.csv')
+# ticket.to_csv('ticket_07.12.csv')
+# kass.to_csv('kass_07.12.csv')
+# afisha.to_csv('afisha_07.12.csv')
 
-# df_combined = pd.concat([ticket, kass, afisha], ignore_index=True)
-# df_combined['Оригинальное название'] = df_combined['Название события']
-# df_combined['Название события'] = df_combined['Название события'].apply(clean_string)
-# driver.close()
-# result = final_collapse(df_combined)
-# result['Дата проведения'] = result['Дата проведения'].astype(str).str.replace(r"[\[\]']", "", regex=True)
+
+df_combined = pd.concat([ticket, kass, afisha], ignore_index=True)
+df_combined['Оригинальное название'] = df_combined['Название события']
+df_combined['Название события'] = df_combined['Название события'].apply(clean_string)
+driver.close()
+result = final_collapse(df_combined)
+result['Дата проведения'] = result['Дата проведения'].astype(str).str.replace(r"[\[\]']", "", regex=True)
